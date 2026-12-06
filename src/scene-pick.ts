@@ -146,6 +146,56 @@ async function scenesForTopic(db: SceneDb, topicId: number): Promise<SceneRow[]>
   return res.results ?? [];
 }
 
+/** True when the scene shows people (hands-only and empty scenes do not count). */
+export function hasPeople(s: { people?: string | null }): boolean {
+  const p = (s.people ?? "").trim().toLowerCase();
+  return p !== "" && !p.startsWith("none") && !p.startsWith("1 hand");
+}
+
+/** Subjects and people of the last real posts (rows with a scene), newest first. */
+async function recentSceneMix(db: SceneDb): Promise<{ subject: string; people: string | null }[]> {
+  const res = await db
+    .prepare("SELECT s.subject AS subject, s.people AS people FROM posts p JOIN scenes s ON s.id = p.scene_id WHERE p.scene_id IS NOT NULL ORDER BY p.created_at DESC LIMIT 8")
+    .bind()
+    .all<{ subject: string; people: string | null }>();
+  return res.results ?? [];
+}
+
+/** No repeat of the last 3 subjects; no objects when 2 of the last 8 posts were objects. Never empties the pool. */
+export function applyVariety<T extends { subject: string }>(list: T[], mix: { subject: string }[]): T[] {
+  const last3 = new Set(mix.slice(0, 3).map((r) => r.subject));
+  let out = list.filter((s) => !last3.has(s.subject));
+  if (out.length < 4) out = list;
+  if (mix.filter((r) => r.subject === "Object").length >= 2) {
+    const noObj = out.filter((s) => s.subject !== "Object");
+    if (noObj.length >= 4) out = noObj;
+  }
+  return out;
+}
+
+/** Candidate list for the AI: at most 3 objects, at least 5 scenes with people when the pool has them. */
+export function balanceMix<T extends { subject: string; people?: string | null }>(list: T[], limit: number): T[] {
+  const picked: T[] = [];
+  let objects = 0;
+  for (const s of list) {
+    if (picked.length >= limit) break;
+    if (s.subject === "Object") {
+      if (objects >= 3) continue;
+      objects++;
+    }
+    picked.push(s);
+  }
+  const want = Math.min(5, list.filter(hasPeople).length);
+  const rest = list.filter((s) => !picked.includes(s) && hasPeople(s));
+  while (picked.filter(hasPeople).length < want && rest.length) {
+    let idx = -1;
+    for (let i = picked.length - 1; i >= 0; i--) if (!hasPeople(picked[i])) { idx = i; break; }
+    if (idx < 0) break;
+    picked[idx] = rest.shift()!;
+  }
+  return picked;
+}
+
 export async function candidateScenes(db: SceneDb, input: CandidateInput, rnd: () => number = Math.random) {
   const limit = Math.min(20, Math.max(3, input.limit ?? 12));
   const recent = new Set(await recentSceneIds(db));
@@ -162,7 +212,7 @@ export async function candidateScenes(db: SceneDb, input: CandidateInput, rnd: (
   let fresh = pool.filter((s) => !recent.has(s.id));
   let note: string | null = null;
 
-  if (fresh.length < 4) {
+  if (fresh.length < 8) {
     // 1) general label of the topic's group
     const topic = await db
       .prepare("SELECT group_name FROM topics WHERE id = ?")
@@ -190,7 +240,11 @@ export async function candidateScenes(db: SceneDb, input: CandidateInput, rnd: (
     note = (note ? note + " " : "") + "Reused least recently used scenes.";
   }
 
-  const chosen = weightedShuffle(fresh, rnd).slice(0, limit);
+  const mix = await recentSceneMix(db);
+  fresh = applyVariety(fresh, mix);
+  // Scenes with people get 3x weight so people show up in about half of the posts.
+  const weighted = fresh.map((s) => ({ ...s, weight: Math.max(1, s.weight ?? 1) * (hasPeople(s) ? 3 : 1) }));
+  const chosen = balanceMix(weightedShuffle(weighted, rnd), limit);
   return {
     count: chosen.length,
     note,
@@ -285,16 +339,33 @@ function compass(value: string | null | undefined, rnd: () => number): string {
 }
 
 export async function recentPostValues(db: SceneDb, limit = 20) {
+  // Only posts made by this system (they have a scene). Imported Facebook rows are skipped.
   const res = await db
-    .prepare("SELECT setup_id, place_id, cast_ids, modifier_ids FROM posts ORDER BY created_at DESC LIMIT ?")
-    .bind(limit)
+    .prepare("SELECT setup_id, place_id, cast_ids, modifier_ids FROM posts WHERE scene_id IS NOT NULL ORDER BY created_at DESC LIMIT ?")
+    .bind(Math.max(limit, 40))
     .all<{ setup_id: number | null; place_id: number | null; cast_ids: string | null; modifier_ids: string | null }>();
   const rows = res.results ?? [];
+  const recentRows = rows.slice(0, limit);
+  const setupCounts = new Map<number, number>();
+  for (const r of rows) if (r.setup_id != null) setupCounts.set(r.setup_id, (setupCounts.get(r.setup_id) ?? 0) + 1);
   return {
-    setups: rows.slice(0, 8).map((r) => r.setup_id).filter((n): n is number => n != null),
-    cast: new Set(rows.flatMap((r) => parseList(r.cast_ids, /,/))),
-    modifiers: new Set(rows.flatMap((r) => parseList(r.modifier_ids, /,/))),
+    setups: rows.slice(0, 15).map((r) => r.setup_id).filter((n): n is number => n != null), // avoid the last 15
+    setupCounts, // use over the last 40, to even out the camera looks
+    cast: new Set(recentRows.flatMap((r) => parseList(r.cast_ids, /,/))),
+    modifiers: new Set(recentRows.flatMap((r) => parseList(r.modifier_ids, /,/))),
   };
+}
+
+/** Pick one item, favouring the ones used least in recent posts. */
+export function pickLeastUsed<T extends { id?: string | number }>(items: T[], counts: Map<number, number>, rnd: () => number = Math.random): T | null {
+  if (!items.length) return null;
+  const w = items.map((i) => 1 / Math.pow(1 + (counts.get(Number(i.id)) ?? 0), 2));
+  let r = rnd() * w.reduce((x, y) => x + y, 0);
+  for (let i = 0; i < items.length; i++) {
+    r -= w[i];
+    if (r <= 0) return items[i];
+  }
+  return items[items.length - 1];
 }
 
 const CAST_PLACE_CONTEXT = ["air", "apron", "cab", "cockpit", "road", "hotel", "out"];
@@ -542,7 +613,7 @@ export async function buildParts(db: SceneDb, input: BuildInput, rnd: () => numb
     };
   }
   const notRecent = moodOk.filter((s) => !recent.setups.includes(Number(s.id)));
-  const setup = pickOne(notRecent.length ? notRecent : moodOk, rnd)!;
+  const setup = pickLeastUsed(notRecent.length ? notRecent : moodOk, recent.setupCounts, rnd)!;
 
   // --- camera ---
   const shots = [scene.shot_type, scene.shot_type_alt ?? ""].filter(Boolean);

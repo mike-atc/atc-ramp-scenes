@@ -1,5 +1,5 @@
 // Full image-prompt job: label -> candidates -> AI pick -> parts -> AI write -> log.
-import { buildParts, candidateScenes, severityAllowed, type SceneDb, type Severity } from "./scene-pick";
+import { buildParts, candidateScenes, hasPeople, severityAllowed, type SceneDb, type Severity } from "./scene-pick";
 
 export interface PromptEnv {
   SCENES: D1Database;
@@ -97,12 +97,17 @@ ${list}`;
 async function pickScene(
   env: PromptEnv,
   story: StoryInput,
-  scenes: { id: number; name: string; description: string; people: string; must_not_imply: string }[],
+  scenes: { id: number; name: string; description: string; people: string; must_not_imply: string; subject?: string }[],
+  relaxed = false,
 ) {
   const system = `You choose the photo scene for a news post. Return one JSON object: {"scene_id": <id or null>, "reason": "<one short sentence>"}.
-Pick the scene that best fits the story. REJECT any scene whose picture would imply facts the story does not state (a cause, blame, casualties, injuries, damage, a delay, a closure, crowd size, who is helping whom, number of items). Use each scene's must_not_imply as a guide. Read the story carefully and check exactly who is affected (a passenger, a crew member, the captain, a child) and reject scenes that show a different person in that role. Prefer a scene set where the story happens: airside (apron, runway, tower, aircraft) for air traffic, radar, runway or flight operations stories; terminal interior only when passengers inside the terminal are the story. Reject a scene whose place does not match where the story happens. If none is safe, return null.`;
+Pick the scene that best fits the story. REJECT any scene whose picture would imply facts the story does not state (a cause, blame, casualties, injuries, damage, a delay, a closure, crowd size, who is helping whom, number of items). Use each scene's must_not_imply as a guide. Read the story carefully and check exactly who is affected (a passenger, a crew member, the captain, a child) and reject scenes that show a different person in that role. Prefer a scene set where the story happens: airside (apron, runway, tower, aircraft) for air traffic, radar, runway or flight operations stories; terminal interior only when passengers inside the terminal are the story. Reject a scene whose place does not match where the story happens. Prefer scenes with people doing something, or a striking place, over objects. Pick an Object scene only when it is a specific, unexpected fit to a concrete detail of the story; avoid the obvious literal prop (calendar, passport, gavel, boarding pass, map, stack of papers) unless nothing else fits.${
+    relaxed
+      ? " No scene is a perfect fit, so choose the closest one that does not contradict the story (wrong person in the role, a different cause, a wrong kind of place). Generic details and small implied facts are acceptable. Return null only if every scene contradicts the story."
+      : " If none is safe, return null."
+  }`;
   const user = `${storyText(story)}\n\nCANDIDATE SCENES:\n${scenes
-    .map((s) => `#${s.id} ${s.name}\n  ${s.description}\n  people: ${s.people}\n  must not imply: ${s.must_not_imply}`)
+    .map((s) => `#${s.id} ${s.name}${s.subject ? ` [${s.subject}]` : ""}\n  ${s.description}\n  people: ${s.people}\n  must not imply: ${s.must_not_imply}`)
     .join("\n")}`;
   const out = await llm(env, env.PICK_MODEL ?? "anthropic/claude-sonnet-5.5", system, user, 2500, "low");
   const id = Number(out.scene_id);
@@ -150,63 +155,70 @@ export async function runPrompt(env: PromptEnv, story: StoryInput) {
   const db = env.SCENES as unknown as SceneDb;
   const lab = await label(env, db, story);
 
-  // B. candidates (with fallback to the general label of the group, then the global general label)
-  let cand = await candidateScenes(db, {
-    topic_id: lab.topic_id,
-    severity: lab.severity,
-    limit: 12,
-    airline: story.airline,
-    aircraft: story.aircraft,
-  });
-  let usedTopic = lab.topic_id;
-  if (cand.count === 0) {
-    cand = await candidateScenes(db, { topic_id: 125, severity: lab.severity, limit: 12 });
-    usedTopic = 125;
-  }
-  // Library has no scene for this severity: use calmer scenes of the topic, then the general label.
-  // The story severity stays (faces hidden for high); only the scene range check is relaxed.
+  // B. candidates. The story keeps its real topic; scenes may come from the group's general label.
+  const groupRow = await db
+    .prepare("SELECT g.id AS id FROM topics t JOIN topics g ON g.group_name = t.group_name AND g.id BETWEEN 110 AND 124 WHERE t.id = ?")
+    .bind(lab.topic_id)
+    .first<{ id: number }>();
+  const groupGeneral = groupRow?.id && groupRow.id !== lab.topic_id ? groupRow.id : null;
+  const refs = { airline: story.airline, aircraft: story.aircraft };
+
+  let cand = await candidateScenes(db, { topic_id: lab.topic_id, severity: lab.severity, limit: 12, ...refs });
+  let sceneTopic = lab.topic_id;
+  const notes: string[] = [];
   let sceneSeverity = lab.severity as "low" | "medium" | "high";
+  // Library has no scene for this severity: use the general label of the group, then calmer scenes. Story severity stays.
+  const lowerSeverities = lab.severity === "high" ? (["high", "medium", "low"] as const) : lab.severity === "medium" ? (["medium", "low"] as const) : (["low"] as const);
   if (cand.count === 0) {
-    const lower = lab.severity === "high" ? (["medium", "low"] as const) : lab.severity === "medium" ? (["low"] as const) : ([] as const);
-    for (const sev of lower) {
-      for (const tid of [lab.topic_id, 125]) {
-        const c = await candidateScenes(db, { topic_id: tid, severity: sev, limit: 12, airline: story.airline, aircraft: story.aircraft });
+    search: for (const sev of lowerSeverities) {
+      for (const tid of [lab.topic_id, groupGeneral, 125]) {
+        if (tid == null) continue;
+        const c = await candidateScenes(db, { topic_id: tid, severity: sev, limit: 12, ...refs });
         if (c.count > 0) {
           cand = c;
-          usedTopic = tid;
+          sceneTopic = tid;
           sceneSeverity = sev;
-          break;
+          if (tid !== lab.topic_id) notes.push(`no scenes for topic ${lab.topic_id}; used topic ${tid}`);
+          if (sev !== lab.severity) notes.push(`scene severity relaxed to ${sev}`);
+          break search;
         }
       }
-      if (cand.count > 0) break;
     }
   }
   if (cand.count === 0) throw new Error(`No scenes for topic ${lab.topic_id} at severity ${lab.severity}.`);
 
-  // C. AI pick
+  // C. AI pick: strict, then relaxed, then the group's general scenes, then the best candidate. Never a random topic.
   let pick = await pickScene(env, story, cand.scenes);
-  let fallback = "";
   if (pick.id == null) {
-    // The AI rejected every candidate: use neutral general-label scenes, never a random topic scene.
-    const general = await candidateScenes(db, { topic_id: 125, severity: "low", limit: 12 });
-    if (general.count > 0) {
-      const second = await pickScene(env, story, general.scenes);
-      const chosen = second.id != null ? second : { id: general.scenes[0].id, reason: "AI rejected all candidates; used a neutral general scene." };
-      pick = chosen;
-      usedTopic = 125;
-      sceneSeverity = "low";
-      fallback = "AI rejected topic candidates; used a neutral general scene.";
-    } else {
-      const rnd = cand.scenes[Math.floor(Math.random() * cand.scenes.length)];
-      pick = { id: rnd.id, reason: "AI rejected all candidates; used a random candidate." };
+    const relaxed = await pickScene(env, story, cand.scenes, true);
+    if (relaxed.id != null) {
+      pick = { id: relaxed.id, reason: relaxed.reason };
+      notes.push("strict pick rejected all; relaxed pick used");
     }
   }
+  if (pick.id == null && groupGeneral && sceneTopic !== groupGeneral) {
+    const general = await candidateScenes(db, { topic_id: groupGeneral, severity: sceneSeverity, limit: 12 });
+    if (general.count > 0) {
+      const g = await pickScene(env, story, general.scenes, true);
+      if (g.id != null) {
+        pick = g;
+        sceneTopic = groupGeneral;
+        notes.push(`used group general label ${groupGeneral}`);
+      }
+    }
+  }
+  if (pick.id == null) {
+    const best = cand.scenes.find((s) => hasPeople(s)) ?? cand.scenes[0];
+    pick = { id: best.id, reason: "AI rejected all candidates; used the best-ranked candidate." };
+    notes.push("AI rejected all; best-ranked candidate used");
+  }
+  const fallback = notes.join("; ");
 
   // D. parts
   const mood = lab.mood;
   let parts = await buildParts(db, {
     scene_id: pick.id!,
-    topic_id: usedTopic,
+    topic_id: lab.topic_id,
     severity: lab.severity,
     scene_severity: sceneSeverity,
     mood,
@@ -222,7 +234,7 @@ export async function runPrompt(env: PromptEnv, story: StoryInput) {
     // mood/setup mismatch: retry with a neutral mood
     parts = await buildParts(db, {
       scene_id: pick.id!,
-      topic_id: usedTopic,
+      topic_id: lab.topic_id,
       severity: lab.severity,
       scene_severity: sceneSeverity,
       mood: "Neutral",
@@ -240,11 +252,21 @@ export async function runPrompt(env: PromptEnv, story: StoryInput) {
   const prompt = await writePrompt(env, story, parts as never);
   if (parts.post_id) {
     await env.SCENES.prepare("UPDATE posts SET final_prompt = ? WHERE id = ?").bind(prompt, parts.post_id).run();
+    try {
+      // Needs the three log columns; harmless if they are not added yet.
+      await env.SCENES.prepare("UPDATE posts SET scene_topic_id = ?, pick_reason = ?, fallback_note = ? WHERE id = ?")
+        .bind(sceneTopic, pick.reason.slice(0, 500), fallback || null, parts.post_id)
+        .run();
+    } catch {
+      /* log columns missing */
+    }
   }
   return {
     prompt,
     post_id: parts.post_id,
-    topic_id: usedTopic,
+    topic_id: lab.topic_id,
+    scene_topic_id: sceneTopic,
+    fallback: fallback || null,
     topic_name: lab.topic_name,
     severity: lab.severity,
     mood: parts.mood,
