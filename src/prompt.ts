@@ -64,6 +64,17 @@ async function llm(env: PromptEnv, model: string, system: string, user: string, 
 const storyText = (s: StoryInput) =>
   `TITLE: ${s.title}\nCAPTION: ${s.caption ?? ""}\nSUMMARY: ${(s.summary ?? "").slice(0, 1500)}`;
 
+// Hard bans apply to every story. Everything else is allowed when the story states it.
+const HARD_BANS =
+  "Never show: blood, wounds or injuries, weapons drawn, physical contact in an attack, a child or baby in danger or in the same frame as any threat or contact, a dead body, nudity, a recognizable real person, a readable name or number.";
+
+// For conflict, crime, assault and unrest stories: show the tension, never the harm.
+const SOFTEN =
+  "Soften every conflict: show the angry or aggressive person from behind, in silhouette, or as a blurred foreground shape; keep faces turned away; use shallow focus, slight motion blur or a long exposure on a raised arm or turning body; shoot over a shoulder, through a seat gap or from a distance; hands only or cropped at the shoulders is fine. Calm people in the scene stay sharp. No contact, no injury.";
+
+/** Fit score below this means the library has no good scene and a new one is written. */
+const MIN_FIT = 6;
+
 // ---------- A. label ----------
 async function label(env: PromptEnv, db: SceneDb, story: StoryInput) {
   const topics =
@@ -100,8 +111,9 @@ async function pickScene(
   scenes: { id: number; name: string; description: string; people: string; must_not_imply: string; subject?: string }[],
   relaxed = false,
 ) {
-  const system = `You choose the photo scene for a news post. Return one JSON object: {"scene_id": <id or null>, "reason": "<one short sentence>"}.
-Pick the scene that best fits the story. REJECT any scene whose picture would imply facts the story does not state (a cause, blame, casualties, injuries, damage, a delay, a closure, crowd size, who is helping whom, number of items). Use each scene's must_not_imply as a guide. Read the story carefully and check exactly who is affected (a passenger, a crew member, the captain, a child) and reject scenes that show a different person in that role. Prefer a scene set where the story happens: airside (apron, runway, tower, aircraft) for air traffic, radar, runway or flight operations stories; terminal interior only when passengers inside the terminal are the story. Reject a scene whose place does not match where the story happens. Prefer scenes with people doing something, or a striking place, over objects. Pick an Object scene only when it is a specific, unexpected fit to a concrete detail of the story; avoid the obvious literal prop (calendar, passport, gavel, boarding pass, map, stack of papers) unless nothing else fits.${
+  const system = `You choose the photo scene for a news post. Return one JSON object: {"scene_id": <id or null>, "fit": <0-10>, "reason": "<one short sentence>"}.
+fit = how well the scene shows the story's main moment (10 = exactly it, 5 = same place or topic only, 0 = unrelated). An empty place or a prop with no people scores at most 4 when the story is about people.
+Pick the scene that best fits the story. Facts the story states are allowed in the picture. REJECT a scene only if it adds a fact the story does not state (a cause, blame, casualties, an arrest, a delay, a closure, crowd size, who is helping whom, number of items) or breaks this hard ban: ${HARD_BANS} Each scene's must_not_imply is only a hint about facts to avoid; ignore the parts the story itself states. Read the story carefully and check exactly who is affected (a passenger, a crew member, the captain, a child) and reject scenes that show a different person in that role. Prefer a scene set where the story happens: airside (apron, runway, tower, aircraft) for air traffic, radar, runway or flight operations stories; terminal interior only when passengers inside the terminal are the story. Reject a scene whose place does not match where the story happens. Prefer scenes with people doing something, or a striking place, over objects. Pick an Object scene only when it is a specific, unexpected fit to a concrete detail of the story; avoid the obvious literal prop (calendar, passport, gavel, boarding pass, map, stack of papers) unless nothing else fits.${
     relaxed
       ? " No scene is a perfect fit, so choose the closest one that does not contradict the story (wrong person in the role, a different cause, a wrong kind of place). Generic details and small implied facts are acceptable. Return null only if every scene contradicts the story."
       : " If none is safe, return null."
@@ -111,14 +123,57 @@ Pick the scene that best fits the story. REJECT any scene whose picture would im
     .join("\n")}`;
   const out = await llm(env, env.PICK_MODEL ?? "anthropic/claude-sonnet-5.5", system, user, 2500, "low");
   const id = Number(out.scene_id);
-  return { id: scenes.some((s) => s.id === id) ? id : null, reason: String(out.reason ?? "") };
+  return { id: scenes.some((s) => s.id === id) ? id : null, reason: String(out.reason ?? ""), fit: Number(out.fit ?? 0) };
+}
+
+
+// ---------- C2. write a new scene when the library has no good fit ----------
+async function writeScene(env: PromptEnv, db: SceneDb, story: StoryInput, lab: { topic_id: number; severity: Severity }) {
+  const places = (
+    (await db.prepare("SELECT id, grp, spot, description FROM places_options WHERE grp != 'Real place' ORDER BY id").bind().all<{ id: number; grp: string; spot: string; description: string }>())
+      .results ?? []
+  );
+  if (!places.length) throw new Error("No places to build a scene on.");
+  const system = `You write one new photo scene for a news post about air travel. Return one JSON object:
+{"place_id": <id from the list>, "name": "<short scene name>", "subject": "People action"|"Object"|"Crowd"|"Place", "shot_type": "Close"|"Medium"|"Wide", "people": "<who is in the picture, how many, which way they face>", "description": "<2-3 sentences of what a camera sees: the place, who is doing what, the key details that tell the story>", "must_not_imply": "<facts the story does NOT state that this picture must not suggest>"}.
+Choose the place where the story happens (the setting only), then add the action and details so the picture shows what happened in the story. Show the story's main moment with people when the story is about people. Invented anonymous people only. No text, logos, airline branding or aircraft models. ${HARD_BANS} ${SOFTEN}`;
+  const user = `${storyText(story)}\n\nPLACES:\n${places.map((p) => `#${p.id} ${p.grp} / ${p.spot}: ${p.description}`).join("\n")}`;
+  const out = await llm(env, env.WRITE_MODEL ?? env.LABEL_MODEL ?? "anthropic/claude-haiku-5.5", system, user, 900);
+  const place = places.find((p) => p.id === Number(out.place_id));
+  const description = String(out.description ?? "").trim();
+  if (!place || description.length < 40) throw new Error("Scene writer returned an unusable scene.");
+  const subject = ["People action", "Object", "Crowd", "Place"].includes(String(out.subject)) ? String(out.subject) : "People action";
+  const shot = ["Close", "Medium", "Wide"].includes(String(out.shot_type)) ? String(out.shot_type) : "Medium";
+  const name = String(out.name ?? "Generated scene").slice(0, 80);
+  // Soft setups for a generated scene: press photo, passenger phone, moody night, 35mm film. Severity range covers the story's own level.
+  await db
+    .prepare(
+      `INSERT INTO scenes (name, topics, severity, shot_type, shot_type_alt, subject, description, place_type, people, refs, must_not_imply, setups, tags, story_blanks, active, weight)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ',1,2,6,13,', ',generated,', 'none', 1, 1)`,
+    )
+    .bind(
+      name,
+      `,${lab.topic_id},`,
+      lab.severity === "low" ? "low-medium" : lab.severity === "medium" ? "low-high" : "medium-high",
+      shot,
+      shot === "Wide" ? "Medium" : "Wide",
+      subject,
+      description,
+      `${place.grp} / ${place.spot}`,
+      String(out.people ?? "").slice(0, 200) || "Invented anonymous people.",
+      String(out.must_not_imply ?? "").slice(0, 300),
+    )
+    .run();
+  const row = await db.prepare("SELECT MAX(id) AS id FROM scenes").bind().first<{ id: number }>();
+  if (!row?.id) throw new Error("Could not read the new scene id.");
+  return { id: row.id, reason: `Wrote a new scene on "${place.spot}": ${name}.` };
 }
 
 // ---------- E. write prompt ----------
 async function writePrompt(env: PromptEnv, story: StoryInput, pkg: Awaited<ReturnType<typeof buildParts>> & { status: 200 }) {
   const system = `You write one photographic image prompt (about 150 words, plain prose, one paragraph) for an image model. Return JSON: {"prompt": "..."}.
 Order: camera and look (device, lens, framing, distance, height and angle, depth of field, shutter feel, color grade, image quality, lens flaws); the subject and action from the scene; the place and modifiers; the people (count, look, expression, pose); light and weather; the mood shown visually, never as an emotion word.
-Rules: describe only what a camera would see. Use the scene description as the base; do not add facts missing from the story (no cause, blame, casualties, counts, delays). Keep to about 5 to 8 distinct props. Do not name the scene, topic or setup. Do not mention airlines or aircraft models; aircraft are plain white and unbranded. Everyone in the picture is an invented anonymous person. Do not add sports gear or odd props (surfboards, skis, golf bags, instruments) unless the story mentions them; luggage is plain. Where the cast lists a role, a gender or an age, use it for the main person only; other people stay generic. If the scene says hands only, show no faces. Keep light and weather coherent: if the package gives conflicting light details (for example night with sunrise, or infrared with daylight), use the time of day and drop the clashing detail. Use only elements in the package; add nothing region-specific (palms, snow, temples) unless the package says so. Screens, boards and signs are present only as unreadable blurs. Make it a modern, clean, well-kept place: never add wear, scuffs, grime, peeling paint, tape or paper notices unless the package says so. Use natural, muted, true-to-life colors like an unedited phone or camera file: no saturated or glowing color, no teal-and-orange, no golden god rays, no dramatic lens flare, no HDR look; screens are dark, blank or heavily blurred, never colorful. Never put posters, advertisements, wall graphics, forms, tickets, bag tags, boarding passes or documents in the picture, and never describe a tail, livery or airline colors anywhere; if the scene needs a surface like that, make it plain blank white or turned away from the camera. Do not use these words: logo, watermark, text, cinematic, stunning, beautiful, hyper-realistic, 8k, masterpiece. Do not restate negatives in the prose; the exclusions are appended separately.`;
+Rules: describe only what a camera would see. Use the scene description as the base; do not add facts missing from the story (no cause, blame, casualties, counts, delays). Keep to about 5 to 8 distinct props. Do not name the scene, topic or setup. Do not mention airlines or aircraft models; aircraft are plain white and unbranded. Everyone in the picture is an invented anonymous person. Do not add sports gear or odd props (surfboards, skis, golf bags, instruments) unless the story mentions them; luggage is plain. Where the cast lists a role, a gender or an age, use it for the main person only; other people stay generic. If the scene says hands only, show no faces. Keep light and weather coherent: if the package gives conflicting light details (for example night with sunrise, or infrared with daylight), use the time of day and drop the clashing detail. Use only elements in the package; add nothing region-specific (palms, snow, temples) unless the package says so. Screens, boards and signs are present only as unreadable blurs. Make it a modern, clean, well-kept place: never add wear, scuffs, grime, peeling paint, tape or paper notices unless the package says so. Use natural, muted, true-to-life colors like an unedited phone or camera file: no saturated or glowing color, no teal-and-orange, no golden god rays, no dramatic lens flare, no HDR look; screens are dark, blank or heavily blurred, never colorful. Never put posters, advertisements, wall graphics, forms, tickets, bag tags, boarding passes or documents in the picture, and never describe a tail, livery or airline colors anywhere; if the scene needs a surface like that, make it plain blank white or turned away from the camera. Do not use these words: logo, watermark, text, cinematic, stunning, beautiful, hyper-realistic, 8k, masterpiece. Do not restate negatives in the prose; the exclusions are appended separately. If the scene shows conflict, anger or confrontation, apply this: ${SOFTEN} ${HARD_BANS}`;
   const user = `STORY: ${story.title}\n${story.caption ?? ""}\n\nPACKAGE:\n${JSON.stringify(
     {
       scene: pkg.scene,
@@ -189,10 +244,23 @@ export async function runPrompt(env: PromptEnv, story: StoryInput) {
 
   // C. AI pick: strict, then relaxed, then the group's general scenes, then the best candidate. Never a random topic.
   let pick = await pickScene(env, story, cand.scenes);
+  const bestFit = pick.fit;
+  if (pick.id == null || pick.fit < MIN_FIT) {
+    // No good fit in the library: write a scene on a library place, save it, and use it.
+    try {
+      const written = await writeScene(env, db, story, { topic_id: lab.topic_id, severity: lab.severity });
+      pick = { id: written.id, reason: written.reason, fit: 10 };
+      sceneTopic = lab.topic_id;
+      sceneSeverity = lab.severity;
+      notes.push(`no library scene fit (best ${bestFit}); wrote scene ${written.id}`);
+    } catch (e) {
+      notes.push(`scene writer failed: ${String(e).slice(0, 120)}`);
+    }
+  }
   if (pick.id == null) {
     const relaxed = await pickScene(env, story, cand.scenes, true);
     if (relaxed.id != null) {
-      pick = { id: relaxed.id, reason: relaxed.reason };
+      pick = { id: relaxed.id, reason: relaxed.reason, fit: relaxed.fit };
       notes.push("strict pick rejected all; relaxed pick used");
     }
   }
@@ -209,7 +277,7 @@ export async function runPrompt(env: PromptEnv, story: StoryInput) {
   }
   if (pick.id == null) {
     const best = cand.scenes.find((s) => hasPeople(s)) ?? cand.scenes[0];
-    pick = { id: best.id, reason: "AI rejected all candidates; used the best-ranked candidate." };
+    pick = { id: best.id, reason: "AI rejected all candidates; used the best-ranked candidate.", fit: 0 };
     notes.push("AI rejected all; best-ranked candidate used");
   }
   const fallback = notes.join("; ");
