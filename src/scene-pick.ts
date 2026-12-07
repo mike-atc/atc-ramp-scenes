@@ -612,8 +612,14 @@ export async function buildParts(db: SceneDb, input: BuildInput, rnd: () => numb
       status: 409 as const,
     };
   }
-  const notRecent = moodOk.filter((s) => !recent.setups.includes(Number(s.id)));
-  const setup = pickLeastUsed(notRecent.length ? notRecent : moodOk, recent.setupCounts, rnd)!;
+  // Lo-fi dial: one roll per post decides rough phone-photo looks vs clean looks (60% for tense, urgent or chaotic moods, else 30%).
+  const LOFI_SETUPS = new Set([2, 17, 19, 20, 21, 22]);
+  const lofiChance = ["tense", "urgent", "chaotic"].includes(mood.toLowerCase()) ? 0.6 : 0.3;
+  const wantLofi = rnd() < lofiChance;
+  const dialPool = moodOk.filter((s) => LOFI_SETUPS.has(Number(s.id)) === wantLofi);
+  const basePool = dialPool.length ? dialPool : moodOk;
+  const notRecent = basePool.filter((s) => !recent.setups.includes(Number(s.id)));
+  const setup = pickLeastUsed(notRecent.length ? notRecent : basePool, recent.setupCounts, rnd)!;
 
   // --- camera ---
   const shots = [scene.shot_type, scene.shot_type_alt ?? ""].filter(Boolean);
