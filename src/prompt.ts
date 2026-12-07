@@ -66,14 +66,14 @@ const storyText = (s: StoryInput) =>
 
 // Hard bans apply to every story. Everything else is allowed when the story states it.
 const HARD_BANS =
-  "Never show: blood, wounds or injuries, weapons drawn, physical contact in an attack, a child or baby in danger or in the same frame as any threat or contact, a dead body, nudity, a recognizable real person, a readable name or number.";
+  "Never show: blood, wounds or injuries, weapons drawn, physical contact in an attack, a child or baby who is hurt, grabbed, struck or in direct physical danger, a dead body, nudity, a recognizable real person, a readable name or number.";
 
 // For conflict, crime, assault and unrest stories: show the tension, never the harm.
 const SOFTEN =
   "Soften every conflict: show the angry or aggressive person from behind, in silhouette, or as a blurred foreground shape; keep faces turned away; use shallow focus, slight motion blur or a long exposure on a raised arm or turning body; shoot over a shoulder, through a seat gap or from a distance; hands only or cropped at the shoulders is fine. Calm people in the scene stay sharp. No contact, no injury.";
 
 /** Fit score below this means the library has no good scene and a new one is written. */
-const MIN_FIT = 6;
+const MIN_FIT = 7;
 
 // ---------- A. label ----------
 async function label(env: PromptEnv, db: SceneDb, story: StoryInput) {
