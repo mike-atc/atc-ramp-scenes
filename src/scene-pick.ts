@@ -287,7 +287,7 @@ const POSITIVE_MOODS = new Set(["calm", "neutral", "hopeful", "celebratory", "cu
 const SETUP_BLOCK: Record<Severity, number[]> = {
   low: [],
   medium: [5, 17],
-  high: [5, 10, 11, 13, 17, 18],
+  high: [5, 10, 11, 13, 17, 18, 21],
 };
 
 const GENERIC_TIMES = ["Sunrise", "Morning", "Midday", "Afternoon", "Golden hour", "Sunset", "Blue hour", "Night"];
