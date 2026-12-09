@@ -182,7 +182,7 @@ Choose the place where the story happens (the setting only), then add the action
   if (uses.includes("livery")) refParts.push("Aircraft livery.");
   else if (uses.includes("aircraft")) refParts.push("Aircraft (background).");
   if (uses.includes("cabin")) refParts.push("Cabin interior.");
-  if (uses.includes("crew") || uses.includes("pilot")) refParts.push(uses.includes("pilot") && !uses.includes("crew") ? "Pilot uniform." : "Cabin crew uniform.");
+  if (uses.includes("crew") || uses.includes("pilot")) refParts.push(uses.includes("pilot") && !uses.includes("crew") ? "Pilot uniform." : "Flight attendant uniform.");
   if (uses.includes("logo")) refParts.push("Airline logo.");
   const refsText = refParts.join(" ") || "none";
   const sceneTags = `,generated,${refParts.length ? "ref," : ""}${uses.includes("livery") || uses.includes("aircraft") ? "acft," : ""}`;
