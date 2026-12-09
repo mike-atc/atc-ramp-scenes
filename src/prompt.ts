@@ -239,7 +239,7 @@ Rules: describe only what a camera would see. Use the scene description as the b
   if (text.length < 80) throw new Error("Writer returned an empty prompt.");
   const tail = [
     "Photo-realistic, ordinary unedited photograph with natural muted colors, no HDR, no glow.",
-    branded ? "No watermarks, no overlay text, no other readable text." : "No readable text, no logos, no watermarks, no overlay text.",
+    branded ? "No watermarks, no overlay text." : "No readable text, no logos, no watermarks, no overlay text.",
     "No recognizable real people.",
     pkg.severity === "high" ? "Faces turned away or too far to see." : "",
     pkg.cast_note?.includes("hands only") ? "No faces visible." : "",
