@@ -100,8 +100,9 @@ export function refNeeds(s: RefScene) {
 export function cabinClass(text: string): "first" | "business" | "economy" {
   const t = text.toLowerCase();
   if (/premium economy|premium eco/.test(t)) return "economy";
-  if (/\bfirst\b|first[- ]class|\bsuite\b/.test(t)) return "first";
-  if (/business|\bbiz\b|lie[- ]flat/.test(t)) return "business";
+  if (/first[- ]class|first cabin|\bfirst suite/.test(t)) return "first";
+  if (/business|\bbiz\b|club suite|club world|lie[- ]flat/.test(t)) return "business";
+  if (/\bsuite\b/.test(t)) return "first";
   return "economy";
 }
 
