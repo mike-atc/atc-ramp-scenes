@@ -159,7 +159,6 @@ async function writeScene(
     avail.airlineOk && "cabin (the seats and cabin interior of the airline)",
     avail.airlineOk && "crew (a flight attendant in the airline uniform)",
     avail.airlineOk && "pilot (a pilot in the airline uniform)",
-    avail.airlineOk && "logo (the airline logo is clearly visible on a vehicle or wall)",
     avail.aircraftOk && "aircraft (the aircraft type is visible, e.g. through a window or in the background)",
   ].filter(Boolean) as string[];
   const refRule = refMenu.length

@@ -174,6 +174,9 @@ async function one(db: RefDb, iata: string, kind: string, cabin?: string): Promi
 /** Max reference images per Flux call. More than 3 causes confusion. */
 export const MAX_REFS = 3;
 
+/** Logo refs are off: Flux moderation rejected a request that included one, and the livery ref already shows the logo. */
+const USE_LOGO_REF = false;
+
 /**
  * Picks up to MAX_REFS reference URLs for this scene.
  * Only what the scene needs. Cabin scenes never get an aircraft ref.
@@ -208,7 +211,7 @@ export async function pickRefs(db: RefDb, story: RefStory, scene: RefScene) {
     add(need.pilot ? "pilot uniform" : "cabin crew uniform", await one(db, iata, need.pilot ? "pilot" : "crew"));
   }
 
-  if (iata && need.logo) add("logo lettering", await one(db, iata, "logo"));
+  if (USE_LOGO_REF && iata && need.logo) add("logo lettering", await one(db, iata, "logo"));
 
   return { urls, roles };
 }
