@@ -1,5 +1,5 @@
 // Full image-prompt job: label -> candidates -> AI pick -> parts -> AI write -> log.
-import { pickRefs, refInstruction, type RefDb } from "./refs";
+import { pickRefs, refAvailability, refInstruction, type RefDb } from "./refs";
 import { buildParts, candidateScenes, hasPeople, severityAllowed, type SceneDb, type Severity } from "./scene-pick";
 
 export interface PromptEnv {
@@ -142,15 +142,32 @@ Pick the scene that best fits the story. Facts the story states are allowed in t
 
 
 // ---------- C2. write a new scene when the library has no good fit ----------
-async function writeScene(env: PromptEnv, db: SceneDb, story: StoryInput, lab: { topic_id: number; severity: Severity }) {
+async function writeScene(
+  env: PromptEnv,
+  db: SceneDb,
+  story: StoryInput,
+  lab: { topic_id: number; severity: Severity },
+  avail: { airlineOk: boolean; aircraftOk: boolean } = { airlineOk: false, aircraftOk: false },
+) {
   const places = (
     (await db.prepare("SELECT id, grp, spot, description FROM places_options WHERE grp != 'Real place' ORDER BY id").bind().all<{ id: number; grp: string; spot: string; description: string }>())
       .results ?? []
   );
   if (!places.length) throw new Error("No places to build a scene on.");
+  const refMenu = [
+    avail.airlineOk && 'livery (the aircraft exterior with the airline paint, tail and name is visible)',
+    avail.airlineOk && "cabin (the seats and cabin interior of the airline)",
+    avail.airlineOk && "crew (a flight attendant in the airline uniform)",
+    avail.airlineOk && "pilot (a pilot in the airline uniform)",
+    avail.airlineOk && "logo (the airline logo is clearly visible on a vehicle or wall)",
+    avail.aircraftOk && "aircraft (the aircraft type is visible, e.g. through a window or in the background)",
+  ].filter(Boolean) as string[];
+  const refRule = refMenu.length
+    ? `Reference photos of the story's airline exist. When the story is about the airline's aircraft, cabin, crew or pilots, make the scene show them and list what the picture needs in "uses": ${refMenu.join("; ")}. Pick only what the picture clearly shows; use [] if none. Never name the airline in the scene: the reference photos carry the branding. Describe the aircraft, cabin or uniform only as "the airline's". Do not describe colors, livery or logo details yourself.`
+    : `No reference photos exist: show no airline branding or aircraft models, and use [] for "uses".`;
   const system = `You write one new photo scene for a news post about air travel. Return one JSON object:
-{"place_id": <id from the list>, "name": "<short scene name>", "subject": "People action"|"Object"|"Crowd"|"Place", "shot_type": "Close"|"Medium"|"Wide", "people": "<who is in the picture, how many, which way they face>", "description": "<2-3 sentences of what a camera sees: the place, who is doing what, the key details that tell the story>", "must_not_imply": "<facts the story does NOT state that this picture must not suggest>"}.
-Choose the place where the story happens (the setting only), then add the action and details so the picture shows what happened in the story. Show the story's main moment with people when the story is about people. ${HOOK} Name the hook first in the description. ${WITNESS} ${POSES} Invented anonymous people only. No text, logos, airline branding or aircraft models. ${HARD_BANS} ${SOFTEN}`;
+{"place_id": <id from the list>, "name": "<short scene name>", "uses": ["livery"|"cabin"|"crew"|"pilot"|"logo"|"aircraft"], "subject": "People action"|"Object"|"Crowd"|"Place", "shot_type": "Close"|"Medium"|"Wide", "people": "<who is in the picture, how many, which way they face>", "description": "<2-3 sentences of what a camera sees: the place, who is doing what, the key details that tell the story>", "must_not_imply": "<facts the story does NOT state that this picture must not suggest>"}.
+Choose the place where the story happens (the setting only), then add the action and details so the picture shows what happened in the story. Show the story's main moment with people when the story is about people. ${HOOK} Name the hook first in the description. ${WITNESS} ${POSES} Invented anonymous people only. No readable text. ${refRule} ${HARD_BANS} ${SOFTEN}`;
   const user = `${storyText(story)}\n\nPLACES:\n${places.map((p) => `#${p.id} ${p.grp} / ${p.spot}: ${p.description}`).join("\n")}`;
   const out = await llm(env, env.WRITE_MODEL ?? env.LABEL_MODEL ?? "anthropic/claude-haiku-5.5", system, user, 900);
   const place = places.find((p) => p.id === Number(out.place_id));
@@ -159,11 +176,23 @@ Choose the place where the story happens (the setting only), then add the action
   const subject = ["People action", "Object", "Crowd", "Place"].includes(String(out.subject)) ? String(out.subject) : "People action";
   const shot = ["Close", "Medium", "Wide"].includes(String(out.shot_type)) ? String(out.shot_type) : "Medium";
   const name = String(out.name ?? "Generated scene").slice(0, 80);
+  const allowed = new Set<string>(refMenu.map((m) => m.split(" ")[0]));
+  const uses = (Array.isArray(out.uses) ? (out.uses as unknown[]) : []).map(String).filter((u) => allowed.has(u));
+  const refParts: string[] = [];
+  if (uses.includes("livery")) refParts.push("Aircraft livery.");
+  else if (uses.includes("aircraft")) refParts.push("Aircraft (background).");
+  if (uses.includes("cabin")) refParts.push("Cabin interior.");
+  if (uses.includes("crew") || uses.includes("pilot")) refParts.push(uses.includes("pilot") && !uses.includes("crew") ? "Pilot uniform." : "Cabin crew uniform.");
+  if (uses.includes("logo")) refParts.push("Airline logo.");
+  const refsText = refParts.join(" ") || "none";
+  const sceneTags = `,generated,${refParts.length ? "ref," : ""}${uses.includes("livery") || uses.includes("aircraft") ? "acft," : ""}`;
+  let peopleText = String(out.people ?? "").slice(0, 200) || "Invented anonymous people.";
+  if (uses.includes("pilot") && !/pilot/i.test(peopleText)) peopleText = `1 pilot. ${peopleText}`.slice(0, 200);
   // Soft setups for a generated scene: press photo, passenger phone, moody night, 35mm film. Severity range covers the story's own level.
   await db
     .prepare(
       `INSERT INTO scenes (name, topics, severity, shot_type, shot_type_alt, subject, description, place_type, people, refs, must_not_imply, setups, tags, story_blanks, active, weight)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ',1,2,6,13,20,22,', ',generated,', 'none', 1, 1)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ',1,2,6,13,20,22,', ?, 'none', 1, 1)`,
     )
     .bind(
       name,
@@ -174,8 +203,10 @@ Choose the place where the story happens (the setting only), then add the action
       subject,
       description,
       `${place.grp} / ${place.spot}`,
-      String(out.people ?? "").slice(0, 200) || "Invented anonymous people.",
+      peopleText,
+      refsText,
       String(out.must_not_imply ?? "").slice(0, 300),
+      sceneTags,
     )
     .run();
   const row = await db.prepare("SELECT MAX(id) AS id FROM scenes").bind().first<{ id: number }>();
@@ -184,10 +215,11 @@ Choose the place where the story happens (the setting only), then add the action
 }
 
 // ---------- E. write prompt ----------
-async function writePrompt(env: PromptEnv, story: StoryInput, pkg: Awaited<ReturnType<typeof buildParts>> & { status: 200 }) {
+async function writePrompt(env: PromptEnv, story: StoryInput, pkg: Awaited<ReturnType<typeof buildParts>> & { status: 200 }, roles: string[] = []) {
+  const branded = roles.some((r) => r === "airline livery" || r === "logo lettering" || r === "cabin crew uniform" || r === "pilot uniform" || r.startsWith("cabin "));
   const system = `You write one photographic image prompt (about 150 words, plain prose, one paragraph) for an image model. Return JSON: {"prompt": "..."}.
 Order: camera and look (device, lens, framing, distance, height and angle, depth of field, shutter feel, color grade, image quality, lens flaws); the subject and action from the scene; the place and modifiers; the people (count, look, expression, pose); light and weather; the mood shown visually, never as an emotion word.
-Rules: describe only what a camera would see. Use the scene description as the base; do not add facts missing from the story (no cause, blame, casualties, counts, delays). Keep to about 5 to 8 distinct props. Do not name the scene, topic or setup. Do not mention airlines or aircraft models; aircraft are plain white and unbranded. Everyone in the picture is an invented anonymous person. Do not add sports gear or odd props (surfboards, skis, golf bags, instruments) unless the story mentions them; luggage is plain. Where the cast lists a role, a gender or an age, use it for the main person only; other people stay generic. If the scene says hands only, show no faces. Keep light and weather coherent: if the package gives conflicting light details (for example night with sunrise, or infrared with daylight), use the time of day and drop the clashing detail. Use only elements in the package; add nothing region-specific (palms, snow, temples) unless the package says so. Screens, boards and signs are present only as unreadable blurs. Make it a modern, clean, well-kept place: never add wear, scuffs, grime, peeling paint, tape or paper notices unless the package says so. Use natural, muted, true-to-life colors like an unedited phone or camera file: no saturated or glowing color, no teal-and-orange, no golden god rays, no dramatic lens flare, no HDR look; screens are dark, blank or heavily blurred, never colorful. Never put posters, advertisements, wall graphics, forms, tickets, bag tags, boarding passes or documents in the picture, and never describe a tail, livery or airline colors anywhere; if the scene needs a surface like that, make it plain blank white or turned away from the camera. Do not use these words: logo, watermark, text, cinematic, stunning, beautiful, hyper-realistic, 8k, masterpiece. Do not restate negatives in the prose; the exclusions are appended separately. Keep the scene's main subject (its hook) large, in focus and easy to read at thumbnail size; any blur, tilt, window droplets, foreground obstruction or cropping stays at the edges and never covers it. If the scene shows conflict, anger or confrontation, apply this: ${SOFTEN} ${HARD_BANS} ${BLANKS} ${POSES} If the setup is a phone, video grab, scanned print, forwarded screenshot or film camera: ${LOFI_FRAMING}`;
+Rules: describe only what a camera would see. Use the scene description as the base; do not add facts missing from the story (no cause, blame, casualties, counts, delays). Keep to about 5 to 8 distinct props. Do not name the scene, topic or setup. ${branded ? "Reference photos define the airline look, so name no airline and no aircraft model; call it the airline's aircraft, cabin or uniform and describe no colors, livery or logo details." : "Do not mention airlines or aircraft models; aircraft are plain white and unbranded."} Everyone in the picture is an invented anonymous person. Do not add sports gear or odd props (surfboards, skis, golf bags, instruments) unless the story mentions them; luggage is plain. Where the cast lists a role, a gender or an age, use it for the main person only; other people stay generic. If the scene says hands only, show no faces. Keep light and weather coherent: if the package gives conflicting light details (for example night with sunrise, or infrared with daylight), use the time of day and drop the clashing detail. Use only elements in the package; add nothing region-specific (palms, snow, temples) unless the package says so. Screens, boards and signs are present only as unreadable blurs. Make it a modern, clean, well-kept place: never add wear, scuffs, grime, peeling paint, tape or paper notices unless the package says so. Use natural, muted, true-to-life colors like an unedited phone or camera file: no saturated or glowing color, no teal-and-orange, no golden god rays, no dramatic lens flare, no HDR look; screens are dark, blank or heavily blurred, never colorful. Never put posters, advertisements, wall graphics, forms, tickets, bag tags, boarding passes or documents in the picture, ${branded ? "and never describe a tail, livery or airline colors yourself; the reference photos supply them." : "and never describe a tail, livery or airline colors anywhere; if the scene needs a surface like that, make it plain blank white or turned away from the camera."} Do not use these words: logo, watermark, text, cinematic, stunning, beautiful, hyper-realistic, 8k, masterpiece. Do not restate negatives in the prose; the exclusions are appended separately. Keep the scene's main subject (its hook) large, in focus and easy to read at thumbnail size; any blur, tilt, window droplets, foreground obstruction or cropping stays at the edges and never covers it. If the scene shows conflict, anger or confrontation, apply this: ${SOFTEN} ${HARD_BANS} ${BLANKS} ${POSES} If the setup is a phone, video grab, scanned print, forwarded screenshot or film camera: ${LOFI_FRAMING}`;
   const user = `STORY: ${story.title}\n${story.caption ?? ""}\n\nPACKAGE:\n${JSON.stringify(
     {
       scene: pkg.scene,
@@ -207,11 +239,11 @@ Rules: describe only what a camera would see. Use the scene description as the b
   if (text.length < 80) throw new Error("Writer returned an empty prompt.");
   const tail = [
     "Photo-realistic, ordinary unedited photograph with natural muted colors, no HDR, no glow.",
-    "No readable text, no logos, no watermarks, no overlay text.",
+    branded ? "No watermarks, no overlay text, no other readable text." : "No readable text, no logos, no watermarks, no overlay text.",
     "No recognizable real people.",
     pkg.severity === "high" ? "Faces turned away or too far to see." : "",
     pkg.cast_note?.includes("hands only") ? "No faces visible." : "",
-    "Any aircraft are plain and unbranded.",
+    branded ? "" : "Any aircraft are plain and unbranded.",
   ]
     .filter(Boolean)
     .join(" ");
@@ -262,7 +294,7 @@ export async function runPrompt(env: PromptEnv, story: StoryInput) {
   if (pick.id == null || pick.fit < MIN_FIT) {
     // No good fit in the library: write a scene on a library place, save it, and use it.
     try {
-      const written = await writeScene(env, db, story, { topic_id: lab.topic_id, severity: lab.severity });
+      const written = await writeScene(env, db, story, { topic_id: lab.topic_id, severity: lab.severity }, await refAvailability(db as never, story));
       pick = { id: written.id, reason: written.reason, fit: 10 };
       sceneTopic = lab.topic_id;
       sceneSeverity = lab.severity;
@@ -331,8 +363,8 @@ export async function runPrompt(env: PromptEnv, story: StoryInput) {
   }
 
   // E. write
-  const basePrompt = await writePrompt(env, story, parts as never);
   const picked = await pickRefs(env.SCENES as unknown as RefDb, story, parts.scene as never);
+  const basePrompt = await writePrompt(env, story, parts as never, picked.roles);
   const prompt = basePrompt + refInstruction(picked.roles, lab.severity);
   if (parts.post_id) {
     await env.SCENES.prepare("UPDATE posts SET final_prompt = ? WHERE id = ?").bind(prompt, parts.post_id).run();

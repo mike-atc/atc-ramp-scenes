@@ -220,7 +220,7 @@ export function refInstruction(roles: string[], severity?: string | null): strin
   let text = "";
   if (roles.length > 0) {
     const list = roles.map((r, i) => `image ${i + 1} = ${r}`).join("; ");
-    text += ` Reference images are attached (${list}). Match the references exactly for ${roles.join(", ")}. Do not copy faces, names, screen content, text or registration codes from the references. No readable text anywhere in the image.`;
+    text += ` Reference images are attached (${list}). Match the references exactly for ${roles.join(", ")}. Do not copy faces, names, screen content or registration codes from the references. No readable text except the airline's own name and logo as shown on the livery or uniform in the references.`;
     if (roles.includes("aircraft type") && !roles.includes("airline livery")) {
       text += " Show the aircraft unpainted, plain white, with no airline livery or branding.";
     }
