@@ -220,8 +220,19 @@ export async function pickRefs(db: RefDb, story: RefStory, scene: RefScene) {
 export function refInstruction(roles: string[], severity?: string | null): string {
   let text = "";
   if (roles.length > 0) {
-    const list = roles.map((r, i) => `image ${i + 1} = ${r}`).join("; ");
-    text += ` Reference images are attached (${list}). Match the references exactly for ${roles.join(", ")}. Do not copy faces, names, screen content or registration codes from the references. No readable text except the airline's own name and logo as shown on the livery or uniform in the references.`;
+    const detail: Record<string, string> = {
+      "airline livery": "airline livery (paint scheme, tail and lettering only)",
+      "aircraft type": "aircraft type (fuselage length, body shape, wings and engines only; keep its size and proportions)",
+    };
+    const list = roles.map((r, i) => `image ${i + 1} = ${detail[r] ?? r}`).join("; ");
+    text += ` Reference images are attached (${list}). Match each reference exactly for its role. Do not copy faces, names, screen content or registration codes from the references.`;
+    const brandedExterior = roles.includes("airline livery") || roles.includes("logo lettering");
+    text += brandedExterior
+      ? " The only readable text allowed is the airline name and logo exactly as shown on the livery in the references; invent no other text."
+      : " No readable text anywhere, no invented signs, names or logos; show a uniform emblem only if it is in the reference.";
+    if (roles.includes("aircraft type") && roles.includes("airline livery")) {
+      text += " The aircraft must have the body shape of the aircraft-type reference, painted in the livery reference.";
+    }
     if (roles.includes("aircraft type") && !roles.includes("airline livery")) {
       text += " Show the aircraft unpainted, plain white, with no airline livery or branding.";
     }
