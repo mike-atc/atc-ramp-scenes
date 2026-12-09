@@ -1,4 +1,5 @@
 // Full image-prompt job: label -> candidates -> AI pick -> parts -> AI write -> log.
+import { pickRefs, refInstruction, type RefDb } from "./refs";
 import { buildParts, candidateScenes, hasPeople, severityAllowed, type SceneDb, type Severity } from "./scene-pick";
 
 export interface PromptEnv {
@@ -330,7 +331,9 @@ export async function runPrompt(env: PromptEnv, story: StoryInput) {
   }
 
   // E. write
-  const prompt = await writePrompt(env, story, parts as never);
+  const basePrompt = await writePrompt(env, story, parts as never);
+  const picked = await pickRefs(env.SCENES as unknown as RefDb, story, parts.scene as never);
+  const prompt = basePrompt + refInstruction(picked.roles, lab.severity);
   if (parts.post_id) {
     await env.SCENES.prepare("UPDATE posts SET final_prompt = ? WHERE id = ?").bind(prompt, parts.post_id).run();
     try {
@@ -357,6 +360,9 @@ export async function runPrompt(env: PromptEnv, story: StoryInput) {
     pick_reason: pick.reason,
     candidate_note: cand.note,
     suggested_topic: lab.suggested_topic || null,
+    reference_urls: picked.urls,
+    reference_roles: picked.roles,
+    reference_inputs: picked.urls.map((url) => ({ type: "image_url", image_url: { url } })),
   };
 }
 

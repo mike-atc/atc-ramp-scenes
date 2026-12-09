@@ -1,3 +1,4 @@
+import { refAvailability, sceneRefsUsable } from "./refs";
 // Scene picking from the ramp-db scene library (D1 binding SCENES).
 // Step B (candidates) and step D (parts) of the new image flow.
 // The AI picks the scene between the two calls; see docs/scene-pick.md.
@@ -199,12 +200,11 @@ export function balanceMix<T extends { subject: string; people?: string | null }
 export async function candidateScenes(db: SceneDb, input: CandidateInput, rnd: () => number = Math.random) {
   const limit = Math.min(20, Math.max(3, input.limit ?? 12));
   const recent = new Set(await recentSceneIds(db));
-  const refsOk = await hasReferences(db, input.airline, input.aircraft);
+  const avail = await refAvailability(db as never, { airline: input.airline, aircraft: input.aircraft });
 
   const usable = (s: SceneRow) => {
     if (!severityAllowed(s.severity, input.severity)) return false;
-    // High severity is never branded, so an aircraft scene is fine unbranded there.
-    if (needsRefs(s) && !refsOk && !input.include_unbranded && input.severity !== "high") return false;
+    if (needsRefs(s) && !input.include_unbranded && !sceneRefsUsable(s, avail)) return false;
     return true;
   };
 
